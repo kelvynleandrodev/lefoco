@@ -1,3 +1,14 @@
+import type {
+  AiConversation,
+  IntellectualSkills,
+  KnowledgeItem,
+  KnowledgeLink,
+  LearningGoal,
+  PrivacyPreferences,
+  ReadingPlan,
+  ReviewCard,
+} from "@/types/domain";
+
 export type BookCategory =
   | "Ficção"
   | "Produtividade"
@@ -43,6 +54,7 @@ export interface Book {
   category: BookCategory;
   coverUrl?: string;
   capturedPhotoUrl?: string;
+  mediaId?: string;
   synopsis?: string;
   aiTip?: string;
   aiIdentified?: boolean;
@@ -91,6 +103,7 @@ export interface AchievementDef {
 }
 
 export interface UserState {
+  schemaVersion?: number;
   xp: number;
   weeklyXp: number;
   gems: number;
@@ -106,8 +119,10 @@ export interface UserState {
   doubleXpUntil?: string;
   mascotAccessory: MascotAccessory;
   unlockedAccessories: MascotAccessory[];
-  aiProvider: "auto" | "gemini" | "openai" | "local";
-  userApiKey?: string;
+  aiProvider: "auto" | "gemini" | "local";
+  privacy: PrivacyPreferences;
+  learningGoals: LearningGoal[];
+  skills: IntellectualSkills;
   pagesByDay: Record<string, number>;
   xpByDay: Record<string, number>;
   questsDate: string;
@@ -122,6 +137,11 @@ export interface AppDataState {
   books: Book[];
   sessions: ReadingSession[];
   user: UserState;
+  knowledgeItems?: KnowledgeItem[];
+  knowledgeLinks?: KnowledgeLink[];
+  reviewCards?: ReviewCard[];
+  aiConversations?: AiConversation[];
+  readingPlans?: ReadingPlan[];
 }
 
 export interface IdentifiedBookCandidate {

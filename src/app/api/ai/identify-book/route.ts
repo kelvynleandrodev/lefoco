@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getAiService } from "@/lib/ai/service";
 import {
   cleanQueryString,
   extractIsbnFromText,
@@ -6,24 +7,10 @@ import {
   mapCategoryToPortuguese,
   searchCatalogBooks,
 } from "@/lib/catalog-lookup";
+import { checkRateLimit, getAiHourlyLimit } from "@/lib/security/rate-limit";
+import { identifyBookRequestSchema } from "@/lib/security/schemas";
+import { verifyRequestAuth } from "@/lib/security/verify-auth";
 import type { BookCategory, IdentifiedBookCandidate } from "@/types/book";
-
-interface OcrLineInput {
-  text: string;
-  height?: number;
-  confidence?: number;
-}
-
-interface IdentifyRequestBody {
-  imageBase64?: string;
-  mimeType?: string;
-  ocrText?: string;
-  ocrLines?: OcrLineInput[];
-  isbn?: string;
-  provider?: "auto" | "gemini" | "openai" | "local";
-  userApiKey?: string;
-  mode?: "cover" | "page";
-}
 
 interface VisionLlmResult {
   title?: string;
@@ -68,110 +55,6 @@ function parseDataUrl(imageBase64: string, fallbackMime = "image/jpeg") {
   return { mimeType: fallbackMime, base64: imageBase64 };
 }
 
-async function callGeminiVision(
-  apiKey: string,
-  base64: string,
-  mimeType: string,
-  mode: "cover" | "page"
-): Promise<VisionLlmResult | null> {
-  const prompt =
-    mode === "page"
-      ? `Analise esta foto de uma página aberta de livro. Identifique o número da página visível (se houver) e, se possível pelos cabeçalhos/rodapés ou texto, o título e autor do livro. Responda APENAS em JSON válido com os campos: {"title": string, "author": string, "detectedPageNumber": number|null, "confidence": number (0 a 1), "aiTipPtBr": string}.`
-      : `Você é uma IA especialista em catalogação de livros. Analise a foto desta capa, contracapa ou código de barras de livro e extraia todas as informações possíveis. Se não tiver certeza do número de páginas exato, faça uma estimativa realista para a edição. Responda APENAS em JSON válido (em português do Brasil para sinopse e dica) com as chaves: {"title": string, "subtitle": string|null, "author": string, "isbn": string|null, "publisher": string|null, "estimatedPages": number, "category": "Ficção"|"Produtividade"|"Tecnologia"|"Psicologia"|"Biografia"|"Fantasia"|"Negócios"|"Ciências"|"Filosofia"|"Outro", "synopsisPtBr": string, "aiTipPtBr": string, "confidence": number (0 a 1)}.`;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 14000);
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-        apiKey
-      )}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: prompt },
-                { inlineData: { mimeType, data: base64 } },
-              ],
-            },
-          ],
-          generationConfig: {
-            responseMimeType: "application/json",
-            temperature: 0.2,
-          },
-        }),
-      }
-    );
-
-    if (!res.ok) return null;
-    const payload = (await res.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
-    const rawText = payload.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) return null;
-    return JSON.parse(rawText) as VisionLlmResult;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function callOpenAiVision(
-  apiKey: string,
-  dataUrl: string,
-  mode: "cover" | "page"
-): Promise<VisionLlmResult | null> {
-  const prompt =
-    mode === "page"
-      ? `Analyze this photo of an open book page. Return valid JSON: {"title": string, "author": string, "detectedPageNumber": number|null, "confidence": number, "aiTipPtBr": string}.`
-      : `Analyze this book cover/back cover photo and return valid JSON in Brazilian Portuguese for synopsis/tip: {"title": string, "subtitle": string|null, "author": string, "isbn": string|null, "publisher": string|null, "estimatedPages": number, "category": "Ficção"|"Produtividade"|"Tecnologia"|"Psicologia"|"Biografia"|"Fantasia"|"Negócios"|"Ciências"|"Filosofia"|"Outro", "synopsisPtBr": string, "aiTipPtBr": string, "confidence": number}.`;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 14000);
-  try {
-    const res = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        model: "gpt-4o-mini",
-        response_format: { type: "json_object" },
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: prompt },
-              { type: "image_url", image_url: { url: dataUrl } },
-            ],
-          },
-        ],
-        max_tokens: 500,
-      }),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = data.choices?.[0]?.message?.content;
-    if (!content) return null;
-    return JSON.parse(content) as VisionLlmResult;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 function detectPageNumberFromOcr(ocrText: string): number | undefined {
   const explicitMatch = ocrText.match(/(?:p[aá]g(?:ina)?\.?\s*|page\s*)(\d{1,4})/i);
   if (explicitMatch) {
@@ -182,7 +65,6 @@ function detectPageNumberFromOcr(ocrText: string): number | undefined {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
-  // Header or footer standalone number
   const edgeLines = [...lines.slice(0, 2), ...lines.slice(-2)];
   for (const line of edgeLines) {
     const m = line.match(/^[-–—\s]*(\d{1,4})[-–—\s]*$/);
@@ -194,7 +76,10 @@ function detectPageNumberFromOcr(ocrText: string): number | undefined {
   return undefined;
 }
 
-function guessTitleAndAuthorFromOcr(ocrText: string, ocrLines: OcrLineInput[]) {
+function guessTitleAndAuthorFromOcr(
+  ocrText: string,
+  ocrLines: Array<{ text: string; height?: number; confidence?: number }>
+) {
   const noiseRegex =
     /(best[\s-]*seller|nova\s+edi[cç][aã]o|edi[cç][aã]o|pref[aá]cio|milh[oõ]es\s+de\s+exemplares|editora|alta\s+books|sextante|companhia\s+das\s+letras|intrinseca|objetiva|harpercollins|rocco|alep[h]?|novatec|l&pm|^\d+$)/i;
 
@@ -210,7 +95,6 @@ function guessTitleAndAuthorFromOcr(ocrText: string, ocrLines: OcrLineInput[]) {
     }))
     .filter((l) => l.text.length >= 2 && !noiseRegex.test(l.text));
 
-  // Rank lines by visual box height (largest text on cover is usually the title)
   const sortedByHeight = [...cleanLines].sort((a, b) => b.height - a.height);
   const topHeight = sortedByHeight[0]?.height ?? 16;
 
@@ -239,44 +123,82 @@ function guessTitleAndAuthorFromOcr(ocrText: string, ocrLines: OcrLineInput[]) {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = (await request.json()) as IdentifyRequestBody;
-    const mode = body.mode ?? "cover";
-    const provider = body.provider ?? "auto";
-    const ocrText = body.ocrText ?? "";
-    const ocrLines = body.ocrLines ?? [];
-    const detectedIsbn = body.isbn || extractIsbnFromText(ocrText);
+    // 1. Autenticação (exige token Firebase quando Firebase estiver configurado)
+    const authResult = await verifyRequestAuth(request, {
+      requireAuthWhenEnabled: true,
+    });
+    if (!authResult.ok) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status });
+    }
 
-    const userKey = body.userApiKey?.trim();
-    const geminiKey =
-      (provider === "gemini" || (provider === "auto" && (!userKey || userKey.startsWith("AIza"))))
-        ? userKey || process.env.GEMINI_API_KEY
-        : process.env.GEMINI_API_KEY;
-    const openAiKey =
-      (provider === "openai" || (provider === "auto" && userKey?.startsWith("sk-")))
-        ? userKey || process.env.OPENAI_API_KEY
-        : process.env.OPENAI_API_KEY;
+    // 2. Rate limiting por usuário/IP
+    const rate = checkRateLimit(
+      `identify:${authResult.actor.uid}`,
+      getAiHourlyLimit(),
+      60 * 60 * 1000
+    );
+    if (!rate.allowed) {
+      return NextResponse.json(
+        {
+          error: `Limite de análises atingido por esta hora. Tente novamente em ${Math.ceil(
+            rate.resetInSeconds / 60
+          )} min.`,
+        },
+        { status: 429 }
+      );
+    }
+
+    // 3. Validação estrita com Zod (tamanho, MIME e formato)
+    const rawJson = await request.json();
+    const parsed = identifyBookRequestSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return NextResponse.json(
+        {
+          error: parsed.error.issues[0]?.message || "Dados de imagem inválidos.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const { imageBase64, mimeType, ocrText, ocrLines, isbn, provider, mode, aiConsent } =
+      parsed.data;
+
+    const detectedIsbn = isbn || extractIsbnFromText(ocrText);
+    const aiService = getAiService();
 
     let llmResult: VisionLlmResult | null = null;
-    let usedEngine: "gemini" | "openai" | "ocr-local" | "catalog" = "ocr-local";
+    let usedEngine: "gemini" | "ocr-local" | "catalog" = "ocr-local";
 
-    if (provider !== "local" && body.imageBase64) {
-      const { mimeType, base64 } = parseDataUrl(body.imageBase64, body.mimeType);
-      if ((provider === "gemini" || provider === "auto") && geminiKey) {
-        llmResult = await callGeminiVision(geminiKey, base64, mimeType, mode);
-        if (llmResult) usedEngine = "gemini";
-      }
-      if (!llmResult && (provider === "openai" || provider === "auto") && openAiKey) {
-        const dataUrl = body.imageBase64.startsWith("data:")
-          ? body.imageBase64
-          : `data:${mimeType};base64,${base64}`;
-        llmResult = await callOpenAiVision(openAiKey, dataUrl, mode);
-        if (llmResult) usedEngine = "openai";
+    // Só envia imagem para Gemini na nuvem quando houver consentimento de IA + chave no servidor
+    const canUseGeminiCloud =
+      provider !== "local" &&
+      Boolean(imageBase64) &&
+      aiConsent &&
+      aiService.isCloudAiConfigured();
+
+    if (canUseGeminiCloud && imageBase64) {
+      const { mimeType: resolvedMime, base64 } = parseDataUrl(imageBase64, mimeType);
+      const visionPrompt =
+        mode === "page"
+          ? `Analise esta foto de uma página aberta de livro. Identifique o número da página visível (se houver) e, se possível pelos cabeçalhos/rodapés, o título e autor do livro. Nunca reproduza trechos extensos do texto. Responda APENAS em JSON válido: {"title": string, "author": string, "detectedPageNumber": number|null, "confidence": number, "aiTipPtBr": string}.`
+          : `Você é uma IA especialista em catalogação de livros. Analise a foto desta capa, contracapa ou código de barras e extraia os metadados bibliográficos sem inventar informações ausentes. Responda APENAS em JSON válido (em português do Brasil para sinopse original curta e dica): {"title": string, "subtitle": string|null, "author": string, "isbn": string|null, "publisher": string|null, "estimatedPages": number, "category": "Ficção"|"Produtividade"|"Tecnologia"|"Psicologia"|"Biografia"|"Fantasia"|"Negócios"|"Ciências"|"Filosofia"|"Outro", "synopsisPtBr": string, "aiTipPtBr": string, "confidence": number}.`;
+
+      const aiRes = await aiService.analyzeImageJson<VisionLlmResult>({
+        task: mode === "page" ? "page_identify" : "book_identify",
+        actorId: authResult.actor.uid,
+        prompt: visionPrompt,
+        imageBase64: base64,
+        mimeType: resolvedMime,
+      });
+
+      if (aiRes?.data) {
+        llmResult = aiRes.data;
+        usedEngine = "gemini";
       }
     }
 
     if (mode === "page") {
-      const pageNum =
-        llmResult?.detectedPageNumber ?? detectPageNumberFromOcr(ocrText);
+      const pageNum = llmResult?.detectedPageNumber ?? detectPageNumberFromOcr(ocrText);
       return NextResponse.json({
         candidate: {
           title: llmResult?.title || "Página fotografada",
@@ -293,7 +215,8 @@ export async function POST(request: NextRequest) {
               : "Não consegui enxergar o número da página com clareza — ajuste manualmente abaixo."),
           rawExtractedText: ocrText.slice(0, 300),
         } satisfies IdentifiedBookCandidate,
-        usedCloudAi: usedEngine === "gemini" || usedEngine === "openai",
+        usedCloudAi: usedEngine === "gemini",
+        rateRemaining: rate.remaining,
       });
     }
 
@@ -318,17 +241,20 @@ export async function POST(request: NextRequest) {
         coverUrl: bestMatch?.coverUrl,
         synopsis: llmResult.synopsisPtBr || bestMatch?.synopsis,
         aiTip:
-          llmResult.aiTipPtBr ||
-          generateAiReadingTip(llmResult.title, category, totalPages),
+          llmResult.aiTipPtBr || generateAiReadingTip(llmResult.title, category, totalPages),
         confidence: llmResult.confidence ?? 0.94,
-        engine: usedEngine,
+        engine: "gemini",
         alternatives: enriched.slice(1, 5),
       };
 
-      return NextResponse.json({ candidate, usedCloudAi: true });
+      return NextResponse.json({
+        candidate,
+        usedCloudAi: true,
+        rateRemaining: rate.remaining,
+      });
     }
 
-    // Zero-key local OCR + Catalog Enrichment engine
+    // Fallback gratuito sem chave / sem consentimento nuvem: OCR Local + Catálogo
     const { guessedTitle, guessedAuthor, searchQuery } = guessTitleAndAuthorFromOcr(
       ocrText,
       ocrLines
@@ -348,7 +274,11 @@ export async function POST(request: NextRequest) {
         rawExtractedText: ocrText.slice(0, 300),
         alternatives: catalogMatches.slice(1, 5),
       };
-      return NextResponse.json({ candidate, usedCloudAi: false });
+      return NextResponse.json({
+        candidate,
+        usedCloudAi: false,
+        rateRemaining: rate.remaining,
+      });
     }
 
     const fallbackCategory: BookCategory = "Outro";
@@ -365,7 +295,11 @@ export async function POST(request: NextRequest) {
       alternatives: [],
     };
 
-    return NextResponse.json({ candidate: fallbackCandidate, usedCloudAi: false });
+    return NextResponse.json({
+      candidate: fallbackCandidate,
+      usedCloudAi: false,
+      rateRemaining: rate.remaining,
+    });
   } catch (error) {
     console.error("AI identify error:", error);
     return NextResponse.json(

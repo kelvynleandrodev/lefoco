@@ -1,9 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   BookOpen,
   Camera,
+  Cloud,
+  CloudOff,
   Compass,
   Flame,
   Gem,
@@ -14,6 +16,7 @@ import {
   Target,
   Trophy,
 } from "lucide-react";
+import { AuthModal } from "@/components/AuthModal";
 import { BookDetailModal } from "@/components/BookDetailModal";
 import { FocusSessionModal } from "@/components/FocusSessionModal";
 import { LibraryView } from "@/components/LibraryView";
@@ -23,14 +26,14 @@ import { ScannerModal } from "@/components/ScannerModal";
 import { SettingsModal } from "@/components/SettingsModal";
 import { TicoMascot } from "@/components/TicoMascot";
 import { TodayView } from "@/components/TodayView";
-import { createInitialAppState, getTodayDateStr } from "@/lib/default-data";
+import { useAppState } from "@/context/AppStateContext";
+import { getTodayDateStr } from "@/lib/default-data";
 import {
   applyActivityToday,
   buildWeeklyLeaderboard,
   getLevelInfo,
   getUserLeague,
   isDoubleXpActive,
-  normalizeDailyRollover,
   updateQuestProgress,
 } from "@/lib/gamification";
 import {
@@ -42,7 +45,6 @@ import {
   playXpSound,
 } from "@/lib/sound-fx";
 import type {
-  AppDataState,
   Book,
   BookCategory,
   BookStatus,
@@ -51,9 +53,6 @@ import type {
 } from "@/types/book";
 
 type NavTab = "hoje" | "trilha" | "estante" | "podio";
-
-const STORAGE_KEY = "lefoco_state_v2";
-const LEGACY_STORAGE_KEY = "lefoco_state_v1";
 
 function triggerConfetti(intense = false) {
   import("canvas-confetti")
@@ -69,13 +68,20 @@ function triggerConfetti(intense = false) {
 }
 
 export function LeFocoApp() {
-  const [state, setState] = useState<AppDataState>(() => createInitialAppState());
-  const [hydrated, setHydrated] = useState(false);
-  const [activeTab, setActiveTab] = useState<NavTab>("hoje");
-  const [toast, setToast] = useState<string | null>(null);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const {
+    state,
+    setState,
+    authUser,
+    syncStatus,
+    systemStatus,
+    toast,
+    showToast,
+    exportBackup,
+    importBackup,
+    resetAllData,
+  } = useAppState();
 
-  // Modals
+  const [activeTab, setActiveTab] = useState<NavTab>("hoje");
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannerMode, setScannerMode] = useState<"cover" | "page">("cover");
   const [scannerTargetBook, setScannerTargetBook] = useState<Book | null>(null);
@@ -86,75 +92,8 @@ export function LeFocoApp() {
 
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [ambientOn, setAmbientOn] = useState(false);
-
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 4200);
-  }, []);
-
-  // Load initial state from localStorage or /api/library
-  useEffect(() => {
-    let active = true;
-    const init = async () => {
-      let loaded: AppDataState | null = null;
-      try {
-        localStorage.removeItem(LEGACY_STORAGE_KEY);
-        const localRaw = localStorage.getItem(STORAGE_KEY);
-        if (localRaw) {
-          loaded = JSON.parse(localRaw) as AppDataState;
-        }
-      } catch {
-        // ignore
-      }
-
-      if (!loaded) {
-        try {
-          const res = await fetch("/api/library");
-          if (res.ok) {
-            const data = (await res.json()) as { state?: AppDataState; persisted?: boolean };
-            if (data.state && data.persisted) {
-              loaded = data.state;
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      if (!active) return;
-      const base = loaded ?? createInitialAppState();
-      const { nextState, recoveryToast } = normalizeDailyRollover(base);
-      setState(nextState);
-      setHydrated(true);
-      if (recoveryToast) {
-        showToast(recoveryToast);
-      }
-    };
-    init();
-    return () => {
-      active = false;
-    };
-  }, [showToast]);
-
-  // Persist state on change
-  useEffect(() => {
-    if (!hydrated) return;
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // ignore quota error
-    }
-    const timer = setTimeout(() => {
-      fetch("/api/library", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ state }),
-      }).catch(() => {});
-    }, 350);
-    return () => clearTimeout(timer);
-  }, [state, hydrated]);
 
   const xpMultiplier = (user: UserState) => (isDoubleXpActive(user) ? 2 : 1);
 
@@ -220,11 +159,7 @@ export function LeFocoApp() {
       updatedUser.totalScans += 1;
       updatedUser.quests = updateQuestProgress(updatedUser.quests, "scan", 1);
       if (payload.currentPage > 0) {
-        updatedUser.quests = updateQuestProgress(
-          updatedUser.quests,
-          "pages",
-          payload.currentPage
-        );
+        updatedUser.quests = updateQuestProgress(updatedUser.quests, "pages", payload.currentPage);
       }
 
       return {
@@ -279,7 +214,8 @@ export function LeFocoApp() {
     const clamped = Math.min(target.totalPages, Math.max(0, newPage));
     const delta = Math.max(0, clamped - target.currentPage);
     const justCompleted = target.status !== "completed" && clamped >= target.totalPages;
-    const baseXp = (delta * 3 + (fromScan ? 15 : 5) + (justCompleted ? 150 : 0)) * xpMultiplier(state.user);
+    const baseXp =
+      (delta * 3 + (fromScan ? 15 : 5) + (justCompleted ? 150 : 0)) * xpMultiplier(state.user);
     const now = new Date().toISOString();
 
     setState((prev) => {
@@ -442,9 +378,7 @@ export function LeFocoApp() {
     }
     const others = candidates.filter((b) => !b.isPrimary);
     const pick =
-      others.length > 0
-        ? others[Math.floor(Math.random() * others.length)]
-        : candidates[0];
+      others.length > 0 ? others[Math.floor(Math.random() * others.length)] : candidates[0];
 
     setState((prev) => ({
       ...prev,
@@ -596,7 +530,7 @@ export function LeFocoApp() {
 
   return (
     <div className="min-h-screen bg-[#0a0b10] text-[#f3f4f8] flex flex-col">
-      {/* Top App Bar (Foco Header!) */}
+      {/* Top App Bar (Foco Header + Conta/Sync) */}
       <header className="sticky top-0 z-30 border-b border-white/6 bg-[#0a0b10]/90 backdrop-blur-md">
         <div className="mx-auto max-w-6xl px-4 h-14 flex items-center justify-between gap-3">
           {/* Brand */}
@@ -613,8 +547,28 @@ export function LeFocoApp() {
             </span>
           </button>
 
-          {/* Gamified Pills (Flame, Gems, Gold Star XP, Gear) */}
+          {/* Gamified Pills + Cloud Sync + Settings */}
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(true)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-bold transition ${
+                authUser
+                  ? "bg-emerald-500/12 border-emerald-400/35 text-emerald-300"
+                  : "bg-[#171824] border-white/10 text-slate-300 hover:border-[#7c6bff]/50 hover:text-white"
+              }`}
+              title={authUser ? `Conectado: ${authUser.email}` : "Conectar conta Firebase"}
+            >
+              {authUser ? <Cloud className="w-3.5 h-3.5" /> : <CloudOff className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">
+                {authUser
+                  ? syncStatus === "syncing"
+                    ? "Salvando..."
+                    : "Nuvem"
+                  : "Entrar"}
+              </span>
+            </button>
+
             <div
               className="inline-flex items-center gap-1 rounded-full bg-[#171824] border border-white/10 px-2.5 py-1 text-xs font-extrabold text-orange-300"
               title="Ofensiva de dias seguidos"
@@ -753,11 +707,7 @@ export function LeFocoApp() {
         <aside className="hidden lg:flex lg:col-span-3 flex-col gap-4 sticky top-20 self-start">
           <div className="foco-card rounded-3xl p-4 space-y-3">
             <div className="flex items-center gap-3">
-              <TicoMascot
-                mood="happy"
-                accessory={state.user.mascotAccessory}
-                size={52}
-              />
+              <TicoMascot mood="happy" accessory={state.user.mascotAccessory} size={52} />
               <div>
                 <p className="text-xs font-bold uppercase tracking-wider text-emerald-400">
                   Nível {levelInfo.level}
@@ -794,7 +744,9 @@ export function LeFocoApp() {
                 <div
                   key={entry.id}
                   className={`flex items-center justify-between rounded-xl px-2.5 py-2 text-xs ${
-                    entry.isUser ? "bg-[#7c6bff]/20 text-white font-bold" : "bg-[#0e0f17] text-slate-300"
+                    entry.isUser
+                      ? "bg-[#7c6bff]/20 text-white font-bold"
+                      : "bg-[#0e0f17] text-slate-300"
                   }`}
                 >
                   <span className="truncate">
@@ -818,7 +770,7 @@ export function LeFocoApp() {
         </aside>
       </div>
 
-      {/* Zero-Guilt Toast Pill (exact Foco toast style!) */}
+      {/* Zero-Guilt Toast Pill */}
       {toast && (
         <div
           role="status"
@@ -828,7 +780,7 @@ export function LeFocoApp() {
         </div>
       )}
 
-      {/* Mobile Bottom 5-Slot Navigation Bar (exact Foco bar + elevated + Camera FAB!) */}
+      {/* Mobile Bottom 5-Slot Navigation Bar */}
       <nav
         aria-label="Navegação principal"
         className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/8 bg-[#10111a]/95 backdrop-blur-lg px-2 pb-[env(safe-area-inset-bottom)]"
@@ -859,7 +811,7 @@ export function LeFocoApp() {
             );
           })}
 
-          {/* Elevated Center + / Camera FAB */}
+          {/* Elevated Center Camera FAB */}
           <div className="flex items-center justify-center">
             <button
               type="button"
@@ -908,7 +860,22 @@ export function LeFocoApp() {
           targetBook={scannerTargetBook}
           existingBooks={state.books}
           aiProvider={state.user.aiProvider}
-          userApiKey={state.user.userApiKey}
+          aiConsent={state.user.privacy.aiProcessingConsent}
+          geminiConfigured={Boolean(systemStatus?.geminiConfigured)}
+          onGrantAiConsent={() => {
+            setState((prev) => ({
+              ...prev,
+              user: {
+                ...prev.user,
+                privacy: {
+                  ...prev.user.privacy,
+                  aiProcessingConsent: true,
+                  aiConsentUpdatedAt: new Date().toISOString(),
+                },
+              },
+            }));
+            showToast("Processamento com Gemini autorizado!");
+          }}
           onClose={() => setScannerOpen(false)}
           onSaveBook={handleSaveScannedBook}
           onUpdatePageFromScan={(bookId, newPage) => handleUpdateBookPage(bookId, newPage, true)}
@@ -994,25 +961,39 @@ export function LeFocoApp() {
         }}
       />
 
-      <SettingsModal
-        open={settingsOpen}
-        user={state.user}
-        onClose={() => setSettingsOpen(false)}
-        onSaveSettings={(patch) => {
-          setState((prev) => ({
-            ...prev,
-            user: { ...prev.user, ...patch },
-          }));
-          showToast("Preferências salvas!");
-        }}
-        onResetDemo={() => {
-          const fresh = createInitialAppState();
-          setState(fresh);
-          localStorage.removeItem(STORAGE_KEY);
-          localStorage.removeItem(LEGACY_STORAGE_KEY);
-          showToast("Todos os dados foram zerados!");
-        }}
-      />
+      {settingsOpen && (
+        <SettingsModal
+          open={settingsOpen}
+          user={state.user}
+          systemStatus={systemStatus}
+          authEmail={authUser?.email}
+          onClose={() => setSettingsOpen(false)}
+          onSaveSettings={(patch) => {
+            setState((prev) => ({
+              ...prev,
+              user: { ...prev.user, ...patch },
+            }));
+            showToast("Preferências e privacidade salvas!");
+          }}
+          onExportBackup={exportBackup}
+          onImportBackup={importBackup}
+          onResetAllData={() => {
+            void resetAllData();
+          }}
+          onOpenAuth={() => setAuthModalOpen(true)}
+        />
+      )}
+
+      {authModalOpen && (
+        <AuthModal
+          open={authModalOpen}
+          authUser={authUser}
+          syncStatus={syncStatus}
+          localBooksCount={state.books.length}
+          onClose={() => setAuthModalOpen(false)}
+          onAuthMessage={(msg) => showToast(msg)}
+        />
+      )}
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import type { AchievementDef, AppDataState, DailyQuest, UserState } from "@/types/book";
+import type { IntellectualSkills, PrivacyPreferences } from "@/types/domain";
 
 export function getTodayDateStr(date = new Date()): string {
   const year = date.getFullYear();
@@ -11,6 +12,24 @@ export function getYesterdayDateStr(date = new Date()): string {
   const d = new Date(date);
   d.setDate(d.getDate() - 1);
   return getTodayDateStr(d);
+}
+
+export function createInitialSkills(): IntellectualSkills {
+  return {
+    conhecimento: 0,
+    disciplina: 0,
+    criatividade: 0,
+    comunicacao: 0,
+    lideranca: 0,
+    pensamentoCritico: 0,
+  };
+}
+
+export function createInitialPrivacy(): PrivacyPreferences {
+  return {
+    aiProcessingConsent: false,
+    retainAiHistoryDays: 0,
+  };
 }
 
 export function createDailyQuests(): DailyQuest[] {
@@ -104,6 +123,7 @@ export const ACHIEVEMENTS_CATALOG: AchievementDef[] = [
 
 export function createInitialUserState(today = getTodayDateStr()): UserState {
   return {
+    schemaVersion: 2,
     xp: 0,
     weeklyXp: 0,
     gems: 0,
@@ -118,6 +138,9 @@ export function createInitialUserState(today = getTodayDateStr()): UserState {
     mascotAccessory: "default",
     unlockedAccessories: ["default"],
     aiProvider: "auto",
+    privacy: createInitialPrivacy(),
+    learningGoals: [],
+    skills: createInitialSkills(),
     pagesByDay: {},
     xpByDay: {},
     questsDate: today,
@@ -135,5 +158,70 @@ export function createInitialAppState(): AppDataState {
     books: [],
     sessions: [],
     user: createInitialUserState(today),
+    knowledgeItems: [],
+    knowledgeLinks: [],
+    reviewCards: [],
+    aiConversations: [],
+    readingPlans: [],
+  };
+}
+
+/**
+ * Migra e sanitiza com segurança qualquer estado salvo em versão anterior,
+ * removendo campos legados sensíveis (ex: userApiKey em texto plano) e
+ * preenchendo defaults dos novos módulos sem perda de dados.
+ */
+export function migrateAppState(raw: Partial<AppDataState> | null | undefined): AppDataState {
+  const defaults = createInitialAppState();
+  if (!raw || typeof raw !== "object") return defaults;
+
+  const rawUser = (raw.user ?? {}) as Partial<UserState> & { userApiKey?: unknown; aiProvider?: string };
+  const safeAiProvider: UserState["aiProvider"] =
+    rawUser.aiProvider === "gemini" || rawUser.aiProvider === "local" || rawUser.aiProvider === "auto"
+      ? rawUser.aiProvider
+      : "auto";
+
+  const sanitizedUser: UserState = {
+    ...defaults.user,
+    ...rawUser,
+    schemaVersion: 2,
+    aiProvider: safeAiProvider,
+    privacy: {
+      ...defaults.user.privacy,
+      ...(rawUser.privacy ?? {}),
+    },
+    skills: {
+      ...defaults.user.skills,
+      ...(rawUser.skills ?? {}),
+    },
+    learningGoals: Array.isArray(rawUser.learningGoals) ? rawUser.learningGoals : [],
+    pagesByDay: rawUser.pagesByDay && typeof rawUser.pagesByDay === "object" ? rawUser.pagesByDay : {},
+    xpByDay: rawUser.xpByDay && typeof rawUser.xpByDay === "object" ? rawUser.xpByDay : {},
+    quests:
+      Array.isArray(rawUser.quests) && rawUser.quests.length > 0
+        ? rawUser.quests
+        : defaults.user.quests,
+    completedMilestones:
+      rawUser.completedMilestones && typeof rawUser.completedMilestones === "object"
+        ? rawUser.completedMilestones
+        : {},
+    unlockedAccessories:
+      Array.isArray(rawUser.unlockedAccessories) && rawUser.unlockedAccessories.length > 0
+        ? rawUser.unlockedAccessories
+        : ["default"],
+  };
+
+  // Garante que nenhuma chave secreta legada permaneça no estado do cliente
+  delete (sanitizedUser as unknown as Record<string, unknown>).userApiKey;
+
+  return {
+    books: Array.isArray(raw.books) ? raw.books : [],
+    sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
+    user: sanitizedUser,
+    knowledgeItems: Array.isArray(raw.knowledgeItems) ? raw.knowledgeItems : [],
+    knowledgeLinks: Array.isArray(raw.knowledgeLinks) ? raw.knowledgeLinks : [],
+    reviewCards: Array.isArray(raw.reviewCards) ? raw.reviewCards : [],
+    aiConversations: Array.isArray(raw.aiConversations) ? raw.aiConversations : [],
+    readingPlans: Array.isArray(raw.readingPlans) ? raw.readingPlans : [],
   };
 }

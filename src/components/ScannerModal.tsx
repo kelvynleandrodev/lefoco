@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { TicoMascot } from "@/components/TicoMascot";
+import { getAuthIdToken } from "@/lib/firebase/auth-client";
 import {
   analyzeBookImageClient,
   fileToDataUrl,
@@ -43,8 +44,10 @@ interface ScannerModalProps {
   mode: "cover" | "page";
   targetBook?: Book | null;
   existingBooks: Book[];
-  aiProvider: "auto" | "gemini" | "openai" | "local";
-  userApiKey?: string;
+  aiProvider: "auto" | "gemini" | "local";
+  aiConsent: boolean;
+  geminiConfigured: boolean;
+  onGrantAiConsent: () => void;
   onClose: () => void;
   onSaveBook: (payload: {
     title: string;
@@ -73,7 +76,9 @@ export function ScannerModal({
   targetBook,
   existingBooks,
   aiProvider,
-  userApiKey,
+  aiConsent,
+  geminiConfigured,
+  onGrantAiConsent,
   onClose,
   onSaveBook,
   onUpdatePageFromScan,
@@ -178,9 +183,9 @@ export function ScannerModal({
     setCapturedFull(rawDataUrl);
 
     try {
-      const skipOcr = Boolean(userApiKey && aiProvider !== "local");
+      const useGemini = aiProvider !== "local" && geminiConfigured && aiConsent;
       const signals = await analyzeBookImageClient(rawDataUrl, {
-        skipOcr,
+        skipOcr: useGemini,
         onProgress: (msg) => setAnalyzeStatus(msg),
       });
       setCapturedThumb(signals.thumbnailDataUrl);
@@ -191,9 +196,13 @@ export function ScannerModal({
           : "IA identificando livro e consultando catálogo..."
       );
 
+      const idToken = await getAuthIdToken();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (idToken) headers.Authorization = `Bearer ${idToken}`;
+
       const response = await fetch("/api/ai/identify-book", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           imageBase64: signals.compressedAiImage,
           mimeType: "image/jpeg",
@@ -201,13 +210,14 @@ export function ScannerModal({
           ocrLines: signals.ocrLines,
           isbn: signals.isbn,
           provider: aiProvider,
-          userApiKey,
+          aiConsent,
           mode,
         }),
       });
 
       if (!response.ok) {
-        throw new Error("Erro ao consultar a IA.");
+        const errBody = (await response.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(errBody?.error || "Erro ao consultar a IA.");
       }
 
       const data = (await response.json()) as {
@@ -308,6 +318,22 @@ export function ScannerModal({
           {errorMsg && (
             <div className="rounded-2xl bg-rose-500/10 border border-rose-500/30 px-4 py-3 text-sm text-rose-200">
               {errorMsg}
+            </div>
+          )}
+
+          {step === "capture" && geminiConfigured && !aiConsent && aiProvider !== "local" && (
+            <div className="rounded-2xl bg-[#191b2c] border border-[#7c6bff]/35 px-4 py-3 flex items-center justify-between gap-3">
+              <p className="text-xs text-slate-300 leading-relaxed">
+                <strong>Gemini Vision disponível:</strong> autorize o envio desta foto para
+                reconhecimento mais preciso (ou continue com OCR local gratuito).
+              </p>
+              <button
+                type="button"
+                onClick={onGrantAiConsent}
+                className="shrink-0 rounded-xl bg-[#7c6bff] px-3 py-1.5 text-xs font-extrabold text-white"
+              >
+                Autorizar
+              </button>
             </div>
           )}
 
